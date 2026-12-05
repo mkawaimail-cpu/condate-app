@@ -560,23 +560,24 @@
         <textarea id="editMemo"></textarea>
       </div>
       <div class="btn-row">
-        <button type="submit" class="btn btn-primary" style="flex:1;">変更を保存</button>
-        <button type="button" class="btn btn-secondary" id="btnCancelEdit">キャンセル</button>
+        <button type="submit" class="btn btn-primary">変更を保存</button>
+        <button type="button" class="btn btn-secondary" id="btnCancelEdit" style="width:100%;">キャンセル</button>
       </div>
     </form>
   </div>
 </div>
 
+<!-- 下部ナビゲーション -->
 <nav class="bottom-nav">
-  <button type="button" class="nav-btn active" data-target="view-suggest">
+  <button type="button" class="nav-btn active" data-view="suggest">
     <span class="nav-icon">🍳</span>
     <span>献立提案</span>
   </button>
-  <button type="button" class="nav-btn" data-target="view-register">
-    <span class="nav-icon">✏️</span>
+  <button type="button" class="nav-btn" data-view="register">
+    <span class="nav-icon">➕</span>
     <span>レシピ登録</span>
   </button>
-  <button type="button" class="nav-btn" data-target="view-list">
+  <button type="button" class="nav-btn" data-view="list">
     <span class="nav-icon">📖</span>
     <span>レシピ一覧</span>
   </button>
@@ -585,440 +586,513 @@
 <div class="toast" id="toast"></div>
 
 <script>
-(function() {
-  const STORAGE_KEY = "kondate_navi_recipes_v1";
-  const GENRES = ["すべて", "和食", "洋食", "中華", "麺・丼", "副菜・汁物", "その他"];
-  let selectedGenre = "すべて";
+  const STORAGE_KEY = 'my_kondate_navi_recipes_v1';
+  const GENRES = ['すべて', '和食', '洋食', '中華', '麺・丼', '副菜・汁物', 'その他'];
+
+  // 曖昧検索用の同義語・表記揺れグループ
+  const SYNONYM_GROUPS = [
+    ['ホイコーロー', '回鍋肉', 'ほいこーろー'],
+    ['にんじん', 'ニンジン', '人参'],
+    ['たまねぎ', 'タマネギ', '玉ねぎ', '玉葱'],
+    ['じゃがいも', 'ジャガイモ', '馬鈴薯'],
+    ['ねぎ', 'ネギ', '葱', '長ねぎ', '長ネギ', '青ねぎ', '青ネギ'],
+    ['しいたけ', 'シイタケ', '椎茸'],
+    ['ピーマン', 'ぴーまん'],
+    ['キャベツ', 'きゃべつ'],
+    ['トマト', 'とまと'],
+    ['豚バラ', '豚バラ肉', 'ぶたばら'],
+    ['鶏もも', '鶏もも肉', 'とりもも'],
+    ['鶏むね', '鶏むね肉', 'とりむね'],
+    ['ひき肉', '挽き肉', 'ミンチ', 'みんち'],
+    ['豆腐', 'とうふ', 'トウフ'],
+    ['卵', 'たまご', 'タマゴ', '玉子'],
+    ['ごはん', 'ご飯', 'ゴハン', 'ライス'],
+    ['うどん', 'ウドン'],
+    ['そば', 'ソバ', '蕎麦'],
+    ['パスタ', 'ぱすた', 'スパゲティ', 'スパゲッティ'],
+    ['チャーハン', '炒飯', '焼飯', 'ちゃーはん'],
+    ['ギョーザ', '餃子', 'ぎょーざ'],
+    ['からあげ', '唐揚げ', 'から揚げ', 'カラアゲ']
+  ];
+
+  // カタカナ→ひらがな、全角英数→半角、小文字化
+  function toHiragana(str) {
+    return str.replace(/[\u30a1-\u30f6]/g, ch =>
+      String.fromCharCode(ch.charCodeAt(0) - 0x60)
+    );
+  }
+
+  function normalizeBase(str) {
+    return toHiragana(String(str || ''))
+      .replace(/[Ａ-Ｚａ-ｚ０-９]/g, s => String.fromCharCode(s.charCodeAt(0) - 0xFEE0))
+      .replace(/\s+/g, '')
+      .toLowerCase()
+      .trim();
+  }
+
+  // 単語が属する同義語グループ（正規化済みセット）を返す
+  function expandTerms(word) {
+    const base = normalizeBase(word);
+    if (!base) return [];
+    const terms = new Set([base]);
+
+    for (const group of SYNONYM_GROUPS) {
+      const normalizedGroup = group.map(normalizeBase);
+      if (normalizedGroup.some(g => g === base || g.includes(base) || base.includes(g))) {
+        normalizedGroup.forEach(g => terms.add(g));
+      }
+    }
+    return Array.from(terms);
+  }
+
+  // 曖昧一致判定（直接部分一致 または 同義語展開後の部分一致）
+  function isFuzzyMatch(targetText, queryWord) {
+    const targetNorm = normalizeBase(targetText);
+    const queryNorm = normalizeBase(queryWord);
+    if (!queryNorm) return true;
+    if (targetNorm.includes(queryNorm)) return true;
+
+    const expandedQueries = expandTerms(queryWord);
+    const expandedTargets = expandTerms(targetText);
+
+    return expandedQueries.some(q =>
+      targetNorm.includes(q) || expandedTargets.some(t => t.includes(q) || q.includes(t))
+    );
+  }
+
+  let recipes = [];
+  let selectedGenre = 'すべて';
+
+  const el = {
+    fridgeInput: document.getElementById('fridgeInput'),
+    btnSuggest: document.getElementById('btnSuggest'),
+    btnClearFridge: document.getElementById('btnClearFridge'),
+    btnSampleData: document.getElementById('btnSampleData'),
+    listReady: document.getElementById('listReady'),
+    listNear: document.getElementById('listNear'),
+    countReady: document.getElementById('countReady'),
+    countNear: document.getElementById('countNear'),
+    recipeForm: document.getElementById('recipeForm'),
+    recipeTitle: document.getElementById('recipeTitle'),
+    recipeGenre: document.getElementById('recipeGenre'),
+    recipeIngredients: document.getElementById('recipeIngredients'),
+    recipeUrl: document.getElementById('recipeUrl'),
+    recipeMemo: document.getElementById('recipeMemo'),
+    genreFilterBar: document.getElementById('genreFilterBar'),
+    searchInput: document.getElementById('searchInput'),
+    listAll: document.getElementById('listAll'),
+    btnExport: document.getElementById('btnExport'),
+    btnImportTrigger: document.getElementById('btnImportTrigger'),
+    importFileInput: document.getElementById('importFileInput'),
+    editModal: document.getElementById('editModal'),
+    editForm: document.getElementById('editForm'),
+    editId: document.getElementById('editId'),
+    editTitle: document.getElementById('editTitle'),
+    editGenre: document.getElementById('editGenre'),
+    editIngredients: document.getElementById('editIngredients'),
+    editUrl: document.getElementById('editUrl'),
+    editMemo: document.getElementById('editMemo'),
+    btnCancelEdit: document.getElementById('btnCancelEdit'),
+    toast: document.getElementById('toast'),
+    networkStatus: document.getElementById('networkStatus'),
+    navBtns: document.querySelectorAll('.nav-btn'),
+    views: document.querySelectorAll('.view')
+  };
 
   function showToast(msg) {
-    const el = document.getElementById("toast");
-    el.textContent = msg;
-    el.classList.add("show");
+    el.toast.textContent = msg;
+    el.toast.classList.add('show');
     clearTimeout(showToast._timer);
-    showToast._timer = setTimeout(() => el.classList.remove("show"), 2200);
+    showToast._timer = setTimeout(() => {
+      el.toast.classList.remove('show');
+    }, 2200);
   }
 
   function loadRecipes() {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
-      if (!raw) return [];
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed : [];
+      recipes = raw ? JSON.parse(raw) : [];
+      if (!Array.isArray(recipes)) recipes = [];
     } catch (e) {
-      return [];
+      recipes = [];
     }
   }
 
-  function saveRecipes(list) {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(list));
+  function saveRecipes() {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(recipes));
   }
 
   function parseIngredients(text) {
-    return String(text || "")
-      .split(/[,、\n\r\t・/]+/)
+    return text
+      .split(/[,、，\n\r\s　・/]+/)
       .map(s => s.trim())
       .filter(Boolean);
   }
 
-  // 簡易表記ゆれ吸収（例：「豚バラ肉」と「豚バラ」を部分一致で判定）
-  function isIngredientMatched(reqItem, fridgeItems) {
-    const a = reqItem.toLowerCase();
-    return fridgeItems.some(f => {
-      const b = f.toLowerCase();
-      if (!a || !b) return false;
-      return a.includes(b) || b.includes(a);
-    });
-  }
-
-  function isSafeHttpUrl(urlStr) {
-    if (!urlStr) return false;
-    try {
-      const u = new URL(urlStr.trim());
-      return u.protocol === "https:" || u.protocol === "http:";
-    } catch (e) {
-      return false;
-    }
-  }
-
   function escapeHtml(str) {
-    return String(str || "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+    return String(str || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 
-  // タブ切り替え
-  document.querySelectorAll(".nav-btn").forEach(btn => {
-    btn.addEventListener("click", () => {
-      const targetId = btn.dataset.target;
-      document.querySelectorAll(".nav-btn").forEach(b => b.classList.remove("active"));
-      btn.classList.add("active");
-      document.querySelectorAll(".view").forEach(v => v.classList.remove("active"));
-      document.getElementById(targetId).classList.add("active");
-      if (targetId === "view-suggest") renderSuggestions();
-      if (targetId === "view-list") renderAllList();
-    });
-  });
+  function sanitizeUrl(url) {
+    const trimmed = String(url || '').trim();
+    if (!trimmed) return '';
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        return parsed.href;
+      }
+    } catch (e) {}
+    return '';
+  }
 
-  // 献立照合
+  // 献立照合（食材の曖昧一致対応）
   function renderSuggestions() {
-    const recipes = loadRecipes();
-    const fridgeItems = parseIngredients(document.getElementById("fridgeInput").value);
-    const readyEl = document.getElementById("listReady");
-    const nearEl = document.getElementById("listNear");
-    const countReadyEl = document.getElementById("countReady");
-    const countNearEl = document.getElementById("countNear");
+    const fridgeItems = parseIngredients(el.fridgeInput.value);
+    const ready = [];
+    const near = [];
 
-    if (recipes.length === 0) {
-      readyEl.innerHTML = '<div class="empty">まだレシピが登録されていません。「レシピ登録」タブから追加するか、サンプルを追加してください。</div>';
-      nearEl.innerHTML = '<div class="empty">登録されたレシピがここに照合されます。</div>';
-      countReadyEl.textContent = "0件";
-      countNearEl.textContent = "0件";
-      return;
-    }
+    for (const r of recipes) {
+      const reqList = Array.isArray(r.ingredients) ? r.ingredients : [];
+      if (reqList.length === 0) continue;
 
-    const readyList = [];
-    const nearList = [];
+      const matched = [];
+      const missing = [];
 
-    recipes.forEach(r => {
-      const ings = Array.isArray(r.ingredients) ? r.ingredients : [];
-      if (ings.length === 0) return;
-      const missing = fridgeItems.length === 0
-        ? [...ings]
-        : ings.filter(item => !isIngredientMatched(item, fridgeItems));
+      for (const ing of reqList) {
+        const hasIt = fridgeItems.some(f => isFuzzyMatch(ing, f) || isFuzzyMatch(f, ing));
+        if (hasIt) {
+          matched.push(ing);
+        } else {
+          missing.push(ing);
+        }
+      }
 
       if (fridgeItems.length > 0 && missing.length === 0) {
-        readyList.push({ recipe: r, missing });
+        ready.push({ recipe: r, matched, missing });
       } else if (fridgeItems.length > 0 && missing.length >= 1 && missing.length <= 2) {
-        nearList.push({ recipe: r, missing });
+        near.push({ recipe: r, matched, missing });
       }
-    });
+    }
 
-    countReadyEl.textContent = readyList.length + "件";
-    countNearEl.textContent = nearList.length + "件";
+    el.countReady.textContent = `${ready.length}件`;
+    el.countNear.textContent = `${near.length}件`;
 
     if (fridgeItems.length === 0) {
-      readyEl.innerHTML = '<div class="empty">上の入力欄に冷蔵庫の食材を入れて「献立を照合する」を押してください。</div>';
-      nearEl.innerHTML = '<div class="empty">買い足し1〜2品で作れる料理がここに表示されます。</div>';
+      el.listReady.innerHTML = `<div class="empty">冷蔵庫にある食材を入力して「献立を照合する」を押してください。</div>`;
+      el.listNear.innerHTML = `<div class="empty">不足1〜2品のレシピがここに表示されます。</div>`;
       return;
     }
 
-    readyEl.innerHTML = readyList.length
-      ? readyList.map(({ recipe }) => buildRecipeCardHtml(recipe, { mode: "ready", fridgeItems })).join("")
-      : '<div class="empty">手元の食材だけですぐ作れるレシピはまだありません。</div>';
+    el.listReady.innerHTML = ready.length
+      ? ready.map(item => createSuggestionCard(item, true)).join('')
+      : `<div class="empty">今すぐ作れる料理はありませんでした。</div>`;
 
-    nearEl.innerHTML = nearList.length
-      ? nearList.map(({ recipe, missing }) => buildRecipeCardHtml(recipe, { mode: "near", fridgeItems, missing })).join("")
-      : '<div class="empty">あと1〜2品買い足せば作れるレシピはありません。</div>';
+    el.listNear.innerHTML = near.length
+      ? near.map(item => createSuggestionCard(item, false)).join('')
+      : `<div class="empty">あと1〜2品でできる料理はありませんでした。</div>`;
   }
 
-  function buildRecipeCardHtml(recipe, opts = {}) {
-    const ings = Array.isArray(recipe.ingredients) ? recipe.ingredients : [];
-    const fridgeItems = opts.fridgeItems || [];
-    const missing = opts.missing || [];
+  function createSuggestionCard({ recipe, matched, missing }, isReady) {
+    const safeUrl = sanitizeUrl(recipe.url);
+    const ingHtml = (recipe.ingredients || []).map(ing => {
+      const isHave = matched.includes(ing);
+      return `<li class="${isHave ? 'ing-have' : 'ing-missing'}">${escapeHtml(ing)} ${isHave ? '（あり）' : '（不足）'}</li>`;
+    }).join('');
 
-    const ingHtml = ings.map(item => {
-      if (opts.mode === "ready") {
-        return `<li class="ing-have">${escapeHtml(item)}（あり）</li>`;
-      }
-      if (opts.mode === "near") {
-        const isMiss = missing.includes(item);
-        return isMiss
-          ? `<li class="ing-missing">${escapeHtml(item)}（買い足し）</li>`
-          : `<li class="ing-have">${escapeHtml(item)}（あり）</li>`;
-      }
-      const have = fridgeItems.length > 0 && isIngredientMatched(item, fridgeItems);
-      return `<li class="${have ? "ing-have" : ""}">${escapeHtml(item)}</li>`;
-    }).join("");
-
-    let statusHtml = "";
-    if (opts.mode === "ready") {
-      statusHtml = `<div class="match-box">必要な材料がすべて揃っています</div>`;
-    } else if (opts.mode === "near") {
-      statusHtml = `<div class="match-box near">買い足し ${missing.length}品：${escapeHtml(missing.join("、"))}</div>`;
-    }
-
-    const linkHtml = isSafeHttpUrl(recipe.url)
-      ? `<div style="margin-top:8px;"><a class="ext-link" href="${escapeHtml(recipe.url)}" target="_blank" rel="noopener noreferrer">参考レシピを開く ↗</a></div>`
-      : "";
-
-    const memoHtml = recipe.memo
-      ? `<div class="memo-text">${escapeHtml(recipe.memo)}</div>`
-      : "";
-
-    const actionHtml = opts.showActions
-      ? `<div class="btn-row">
-           <button type="button" class="btn btn-outline" data-edit="${escapeHtml(recipe.id)}">編集</button>
-           <button type="button" class="btn btn-danger" data-delete="${escapeHtml(recipe.id)}">削除</button>
-         </div>`
-      : "";
+    const statusText = isReady
+      ? '材料がすべて揃っています！'
+      : `あと「${missing.join('・')}」で完成`;
 
     return `
       <article class="recipe-card">
         <div class="recipe-top">
           <h3 class="recipe-title">${escapeHtml(recipe.title)}</h3>
-          <span class="genre-tag">${escapeHtml(recipe.genre || "その他")}</span>
+          <span class="genre-tag">${escapeHtml(recipe.genre || 'その他')}</span>
         </div>
-        ${statusHtml}
+        <div class="match-box ${isReady ? '' : 'near'}">${escapeHtml(statusText)}</div>
         <ul class="ing-list">${ingHtml}</ul>
-        ${memoHtml}
-        ${linkHtml}
-        ${actionHtml}
+        ${recipe.memo ? `<div class="memo-text">${escapeHtml(recipe.memo)}</div>` : ''}
+        ${safeUrl ? `<div style="margin-top:8px;"><a class="ext-link" href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">参考レシピを開く ↗</a></div>` : ''}
       </article>
     `;
   }
 
-  // 新規登録
-  document.getElementById("recipeForm").addEventListener("submit", e => {
+  // レシピ一覧の曖昧検索（料理名・ジャンル・材料・メモに同義語/表記揺れでヒット）
+  function renderGenreFilter() {
+    el.genreFilterBar.innerHTML = GENRES.map(g => {
+      const active = g === selectedGenre ? 'active' : '';
+      return `<button type="button" class="chip ${active}" data-genre="${escapeHtml(g)}">${escapeHtml(g)}</button>`;
+    }).join('');
+
+    el.genreFilterBar.querySelectorAll('.chip').forEach(btn => {
+      btn.addEventListener('click', () => {
+        selectedGenre = btn.dataset.genre;
+        renderGenreFilter();
+        renderAllRecipes();
+      });
+    });
+  }
+
+  function renderAllRecipes() {
+    const rawQuery = el.searchInput.value.trim();
+    const keywords = rawQuery ? rawQuery.split(/[\s　]+/).filter(Boolean) : [];
+
+    const filtered = recipes.filter(r => {
+      const genreOk = selectedGenre === 'すべて' || r.genre === selectedGenre;
+      if (!genreOk) return false;
+      if (keywords.length === 0) return true;
+
+      const ingText = (r.ingredients || []).join(' ');
+      const searchableFields = [r.title || '', ingText, r.memo || '', r.genre || ''];
+
+      return keywords.every(kw =>
+        searchableFields.some(field => isFuzzyMatch(field, kw))
+      );
+    });
+
+    if (filtered.length === 0) {
+      el.listAll.innerHTML = `<div class="empty">該当するレシピがありません。</div>`;
+      return;
+    }
+
+    el.listAll.innerHTML = filtered.map(r => {
+      const safeUrl = sanitizeUrl(r.url);
+      return `
+        <article class="recipe-card">
+          <div class="recipe-top">
+            <h3 class="recipe-title">${escapeHtml(r.title)}</h3>
+            <span class="genre-tag">${escapeHtml(r.genre || 'その他')}</span>
+          </div>
+          <div class="hint" style="margin-top:6px;">材料：${escapeHtml((r.ingredients || []).join('、'))}</div>
+          ${r.memo ? `<div class="memo-text">${escapeHtml(r.memo)}</div>` : ''}
+          ${safeUrl ? `<div style="margin-top:8px;"><a class="ext-link" href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">参考レシピを開く ↗</a></div>` : ''}
+          <div class="btn-row">
+            <button type="button" class="btn btn-outline" onclick="openEditModal('${escapeHtml(r.id)}')">編集</button>
+            <button type="button" class="btn btn-danger" onclick="deleteRecipe('${escapeHtml(r.id)}')">削除</button>
+          </div>
+        </article>
+      `;
+    }).join('');
+  }
+
+  el.recipeForm.addEventListener('submit', e => {
     e.preventDefault();
-    const title = document.getElementById("recipeTitle").value.trim();
-    const genre = document.getElementById("recipeGenre").value;
-    const ingredients = parseIngredients(document.getElementById("recipeIngredients").value);
-    const url = document.getElementById("recipeUrl").value.trim();
-    const memo = document.getElementById("recipeMemo").value.trim();
+    const title = el.recipeTitle.value.trim();
+    const genre = el.recipeGenre.value;
+    const ingredients = parseIngredients(el.recipeIngredients.value);
+    const url = el.recipeUrl.value.trim();
+    const memo = el.recipeMemo.value.trim();
 
     if (!title || ingredients.length === 0) {
-      showToast("料理名と材料を入力してください");
-      return;
-    }
-    if (url && !isSafeHttpUrl(url)) {
-      showToast("URLは http:// または https:// で始めてください");
+      showToast('料理名と材料を入力してください');
       return;
     }
 
-    const recipes = loadRecipes();
     recipes.unshift({
-      id: "r_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6),
+      id: 'rec_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
       title,
       genre,
       ingredients,
       url,
       memo,
-      updatedAt: Date.now()
+      updatedAt: new Date().toISOString()
     });
-    saveRecipes(recipes);
-    e.target.reset();
-    showToast("レシピを保存しました");
+
+    saveRecipes();
+    el.recipeForm.reset();
+    showToast('レシピを保存しました');
+    renderAllRecipes();
     renderSuggestions();
   });
 
-  // ジャンルフィルター＆一覧
-  function renderGenreChips() {
-    const bar = document.getElementById("genreFilterBar");
-    bar.innerHTML = GENRES.map(g => {
-      const active = g === selectedGenre ? "active" : "";
-      return `<button type="button" class="chip ${active}" data-genre="${escapeHtml(g)}">${escapeHtml(g)}</button>`;
-    }).join("");
+  window.openEditModal = function(id) {
+    const target = recipes.find(r => r.id === id);
+    if (!target) return;
+    el.editId.value = target.id;
+    el.editTitle.value = target.title || '';
+    el.editGenre.value = target.genre || 'その他';
+    el.editIngredients.value = (target.ingredients || []).join('、');
+    el.editUrl.value = target.url || '';
+    el.editMemo.value = target.memo || '';
+    el.editModal.classList.add('open');
+  };
 
-    bar.querySelectorAll(".chip").forEach(chip => {
-      chip.addEventListener("click", () => {
-        selectedGenre = chip.dataset.genre;
-        renderGenreChips();
-        renderAllList();
-      });
-    });
+  function closeEditModal() {
+    el.editModal.classList.remove('open');
   }
 
-  function renderAllList() {
-    const recipes = loadRecipes();
-    const q = document.getElementById("searchInput").value.trim().toLowerCase();
-    const container = document.getElementById("listAll");
-
-    const filtered = recipes.filter(r => {
-      const genreOk = selectedGenre === "すべて" || r.genre === selectedGenre;
-      if (!genreOk) return false;
-      if (!q) return true;
-      const inTitle = (r.title || "").toLowerCase().includes(q);
-      const inIng = (r.ingredients || []).some(i => i.toLowerCase().includes(q));
-      const inMemo = (r.memo || "").toLowerCase().includes(q);
-      return inTitle || inIng || inMemo;
-    });
-
-    if (filtered.length === 0) {
-      container.innerHTML = '<div class="empty">該当するレシピがありません。</div>';
-      return;
-    }
-
-    container.innerHTML = filtered.map(r => buildRecipeCardHtml(r, { showActions: true })).join("");
-
-    container.querySelectorAll("[data-delete]").forEach(btn => {
-      btn.addEventListener("click", () => {
-        const id = btn.dataset.delete;
-        if (!confirm("このレシピを削除しますか？")) return;
-        const next = loadRecipes().filter(item => item.id !== id);
-        saveRecipes(next);
-        renderAllList();
-        renderSuggestions();
-        showToast("削除しました");
-      });
-    });
-
-    container.querySelectorAll("[data-edit]").forEach(btn => {
-      btn.addEventListener("click", () => {
-        const id = btn.dataset.edit;
-        const target = loadRecipes().find(item => item.id === id);
-        if (!target) return;
-        document.getElementById("editId").value = target.id;
-        document.getElementById("editTitle").value = target.title;
-        document.getElementById("editGenre").value = target.genre || "その他";
-        document.getElementById("editIngredients").value = (target.ingredients || []).join("、");
-        document.getElementById("editUrl").value = target.url || "";
-        document.getElementById("editMemo").value = target.memo || "";
-        document.getElementById("editModal").classList.add("open");
-      });
-    });
-  }
-
-  document.getElementById("btnCancelEdit").addEventListener("click", () => {
-    document.getElementById("editModal").classList.remove("open");
+  el.btnCancelEdit.addEventListener('click', closeEditModal);
+  el.editModal.addEventListener('click', e => {
+    if (e.target === el.editModal) closeEditModal();
   });
 
-  document.getElementById("editForm").addEventListener("submit", e => {
+  el.editForm.addEventListener('submit', e => {
     e.preventDefault();
-    const id = document.getElementById("editId").value;
-    const title = document.getElementById("editTitle").value.trim();
-    const genre = document.getElementById("editGenre").value;
-    const ingredients = parseIngredients(document.getElementById("editIngredients").value);
-    const url = document.getElementById("editUrl").value.trim();
-    const memo = document.getElementById("editMemo").value.trim();
+    const id = el.editId.value;
+    const idx = recipes.findIndex(r => r.id === id);
+    if (idx === -1) return;
 
+    const title = el.editTitle.value.trim();
+    const ingredients = parseIngredients(el.editIngredients.value);
     if (!title || ingredients.length === 0) {
-      showToast("料理名と材料を入力してください");
-      return;
-    }
-    if (url && !isSafeHttpUrl(url)) {
-      showToast("URLは http:// または https:// で始めてください");
+      showToast('料理名と材料を入力してください');
       return;
     }
 
-    const next = loadRecipes().map(item => item.id === id
-      ? { ...item, title, genre, ingredients, url, memo, updatedAt: Date.now() }
-      : item
-    );
-    saveRecipes(next);
-    document.getElementById("editModal").classList.remove("open");
-    renderAllList();
+    recipes[idx] = {
+      ...recipes[idx],
+      title,
+      genre: el.editGenre.value,
+      ingredients,
+      url: el.editUrl.value.trim(),
+      memo: el.editMemo.value.trim(),
+      updatedAt: new Date().toISOString()
+    };
+
+    saveRecipes();
+    closeEditModal();
+    showToast('レシピを更新しました');
+    renderAllRecipes();
     renderSuggestions();
-    showToast("更新しました");
   });
 
-  // サンプルデータ追加（重複防止）
-  document.getElementById("btnSampleData").addEventListener("click", () => {
+  window.deleteRecipe = function(id) {
+    if (!confirm('このレシピを削除しますか？')) return;
+    recipes = recipes.filter(r => r.id !== id);
+    saveRecipes();
+    showToast('削除しました');
+    renderAllRecipes();
+    renderSuggestions();
+  };
+
+  el.btnSuggest.addEventListener('click', renderSuggestions);
+  el.fridgeInput.addEventListener('keydown', e => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      renderSuggestions();
+    }
+  });
+
+  el.btnClearFridge.addEventListener('click', () => {
+    el.fridgeInput.value = '';
+    renderSuggestions();
+  });
+
+  el.btnSampleData.addEventListener('click', () => {
     const samples = [
       {
-        id: "sample_1",
-        title: "豚バラとキャベツの味噌炒め",
-        genre: "和食",
-        ingredients: ["豚バラ肉", "キャベツ", "味噌", "酒"],
-        url: "",
-        memo: "キャベツはざく切り、豚肉を炒めてからキャベツと合わせ、酒と味噌で味付け。"
+        id: 'sample_1',
+        title: '回鍋肉（ホイコーロー）',
+        genre: '中華',
+        ingredients: ['豚バラ肉', 'キャベツ', 'ピーマン', '長ねぎ', '味噌'],
+        url: '',
+        memo: '豚肉と野菜を炒めて甜面醬・味噌ダレで仕上げる',
+        updatedAt: new Date().toISOString()
       },
       {
-        id: "sample_2",
-        title: "野菜たっぷり卵炒め",
-        genre: "中華",
-        ingredients: ["卵", "玉ねぎ", "キャベツ", "鶏ガラスープの素", "ごま油"],
-        url: "",
-        memo: "卵は半熟で一度取り出し、野菜を炒めて戻し合わせる。"
+        id: 'sample_2',
+        title: '肉じゃが',
+        genre: '和食',
+        ingredients: ['じゃがいも', 'たまねぎ', 'にんじん', '豚バラ肉', '醤油'],
+        url: '',
+        memo: '落し蓋をして中火で煮含める',
+        updatedAt: new Date().toISOString()
       },
       {
-        id: "sample_3",
-        title: "豚バラと玉ねぎのしょうが焼き",
-        genre: "和食",
-        ingredients: ["豚バラ肉", "玉ねぎ", "しょうゆ", "みりん", "しょうが"],
-        url: "",
-        memo: "たれは事前に混ぜておくと焦げにくい。"
+        id: 'sample_3',
+        title: '野菜たっぷりチャーハン',
+        genre: '中華',
+        ingredients: ['ごはん', '卵', 'ねぎ', 'にんじん'],
+        url: '',
+        memo: '強火で手早く炒める',
+        updatedAt: new Date().toISOString()
       }
     ];
-    const current = loadRecipes();
-    const existingIds = new Set(current.map(r => r.id));
-    const toAdd = samples.filter(s => !existingIds.has(s.id));
-    if (toAdd.length === 0) {
-      showToast("サンプルは既に追加済みです");
-      return;
+
+    const existingIds = new Set(recipes.map(r => r.id));
+    let added = 0;
+    for (const s of samples) {
+      if (!existingIds.has(s.id)) {
+        recipes.push(s);
+        added++;
+      }
     }
-    saveRecipes([...toAdd, ...current]);
+    saveRecipes();
+    renderAllRecipes();
     renderSuggestions();
-    renderAllList();
-    showToast("サンプルレシピを追加しました");
+    showToast(added > 0 ? `サンプルを${added}件追加しました` : 'サンプルは追加済みです');
   });
 
-  // JSONバックアップ・復元
-  document.getElementById("btnExport").addEventListener("click", () => {
-    const data = JSON.stringify(loadRecipes(), null, 2);
-    const blob = new Blob([data], { type: "application/json" });
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = "kondate-recipes-backup.json";
+  el.searchInput.addEventListener('input', renderAllRecipes);
+
+  el.btnExport.addEventListener('click', () => {
+    const blob = new Blob([JSON.stringify(recipes, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `kondate-backup-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
-    URL.revokeObjectURL(a.href);
-    showToast("JSONを書き出しました");
+    URL.revokeObjectURL(url);
+    showToast('JSONを書き出しました');
   });
 
-  document.getElementById("btnImportTrigger").addEventListener("click", () => {
-    document.getElementById("importFileInput").click();
+  el.btnImportTrigger.addEventListener('click', () => {
+    el.importFileInput.click();
   });
 
-  document.getElementById("importFileInput").addEventListener("change", e => {
+  el.importFileInput.addEventListener('change', e => {
     const file = e.target.files && e.target.files[0];
     if (!file) return;
     const reader = new FileReader();
     reader.onload = () => {
       try {
-        const imported = JSON.parse(reader.result);
-        if (!Array.isArray(imported)) {
-          showToast("無効なJSON形式です");
-          return;
-        }
-        const cleaned = imported
-          .filter(x => x && typeof x.title === "string" && x.title.trim())
-          .map((x, idx) => ({
-            id: typeof x.id === "string" && x.id ? x.id : "imp_" + Date.now() + "_" + idx,
-            title: x.title.trim(),
-            genre: GENRES.includes(x.genre) ? x.genre : "その他",
-            ingredients: Array.isArray(x.ingredients) ? x.ingredients.map(String).map(s => s.trim()).filter(Boolean) : parseIngredients(x.ingredients),
-            url: isSafeHttpUrl(x.url) ? x.url.trim() : "",
-            memo: typeof x.memo === "string" ? x.memo : "",
-            updatedAt: Date.now()
-          }));
-        saveRecipes(cleaned);
+        const parsed = JSON.parse(reader.result);
+        if (!Array.isArray(parsed)) throw new Error('Invalid format');
+        recipes = parsed;
+        saveRecipes();
+        renderAllRecipes();
         renderSuggestions();
-        renderAllList();
-        showToast(cleaned.length + "件のレシピを読み込みました");
+        showToast(`JSONから${recipes.length}件読み込みました`);
       } catch (err) {
-        showToast("JSONの読み込みに失敗しました");
+        showToast('JSONの読み込みに失敗しました');
       }
+      el.importFileInput.value = '';
     };
     reader.readAsText(file);
-    e.target.value = "";
   });
 
-  document.getElementById("btnSuggest").addEventListener("click", renderSuggestions);
-  document.getElementById("btnClearFridge").addEventListener("click", () => {
-    document.getElementById("fridgeInput").value = "";
-    renderSuggestions();
+  el.navBtns.forEach(btn => {
+    btn.addEventListener('click', () => {
+      const targetView = btn.dataset.view;
+      el.navBtns.forEach(b => b.classList.toggle('active', b === btn));
+      el.views.forEach(v => v.classList.toggle('active', v.id === `view-${targetView}`));
+      if (targetView === 'list') renderAllRecipes();
+      if (targetView === 'suggest') renderSuggestions();
+    });
   });
-  document.getElementById("searchInput").addEventListener("input", renderAllList);
 
   function updateNetworkBadge() {
-    const badge = document.getElementById("networkStatus");
-    badge.textContent = navigator.onLine ? "ローカル保存・対応済" : "オフライン動作中";
+    el.networkStatus.textContent = navigator.onLine ? 'ローカル保存' : 'オフライン動作中';
   }
-  window.addEventListener("online", updateNetworkBadge);
-  window.addEventListener("offline", updateNetworkBadge);
+  window.addEventListener('online', updateNetworkBadge);
+  window.addEventListener('offline', updateNetworkBadge);
 
-  if ("serviceWorker" in navigator) {
-    window.addEventListener("load", () => {
-      navigator.serviceWorker.register("./sw.js").catch(() => {});
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('./sw.js').catch(() => {});
     });
   }
 
+  loadRecipes();
   updateNetworkBadge();
-  renderGenreChips();
+  renderGenreFilter();
+  renderAllRecipes();
   renderSuggestions();
-})();
 </script>
 </body>
 </html>
-
